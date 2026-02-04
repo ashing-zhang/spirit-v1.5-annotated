@@ -33,9 +33,14 @@ class PolicyFeature:
     shape: Tuple
 
 
+'''
+    create_stats_buffers 函数的主要功能是 为需要归一化的特征创建并初始化统计缓冲区
+    （Statistics Buffers） 。这些缓冲区通常用于存储特征的最小值（min）和最大值（max），
+    以便在模型推理或训练时对输入数据进行归一化处理（特别是 Min-Max 归一化）。
+'''
 def create_stats_buffers(
     features: dict[str, PolicyFeature],
-    norm_map: dict[str, NormalizationMode],
+    norm_map: dict[str, NormalizationMode], # 归一化策略映射（特征类型 -> 归一化模式）
     stats: dict[str, dict[str, Tensor]] | None = None,
 ) -> dict[str, dict[str, nn.ParameterDict]]:
     stats_buffers = {}
@@ -44,8 +49,14 @@ def create_stats_buffers(
         if norm_mode is NormalizationMode.IDENTITY:
             continue
         assert isinstance(norm_mode, NormalizationMode)
+        # 目前代码仅支持 MIN_MAX ，遇到其他模式会报错。
         if norm_mode is not NormalizationMode.MIN_MAX:
             raise ValueError(f"Unsupported normalization mode: {norm_mode}")
+        '''
+            目的 ：图像归一化通常是基于通道（Channel）进行的。将形状设为 (C, 1, 1) 
+            可以利用 PyTorch 的广播机制（Broadcasting），让同一个通道的 min/max 
+            值自动应用到该通道的所有像素（H, W）上，节省内存并简化计算。
+        '''
         shape = tuple(ft.shape)
         if ft.type is FeatureType.VISUAL:
             assert len(shape) == 3, f"number of dimensions of {key} != 3 ({shape=}"
@@ -85,12 +96,18 @@ def build_norm_state(
     stats: dict[str, dict[str, Tensor]] | None = None,
 ) -> tuple[dict[FeatureType, NormalizationMode], dict[str, nn.ParameterDict]]:
     norm_mode_map: dict[FeatureType, NormalizationMode] = {}
+    # 解析归一化配置
     for k, v in (norm_map or {}).items():
         ft = k if isinstance(k, FeatureType) else FeatureType(k)
         mode = v if isinstance(v, NormalizationMode) else NormalizationMode(v)
         if mode not in (NormalizationMode.IDENTITY, NormalizationMode.MIN_MAX):
             raise ValueError(f"Unsupported normalization mode: {mode}")
         norm_mode_map[ft] = mode
+    '''
+        - 创建统计缓冲区
+        - stats_buffers : 一个字典，键是特征名，值是包含 min 和 max 参数（不可训练）的 
+          ParameterDict ，用于在该特征进行 Min-Max 归一化时使用。
+    '''
     stats_buffers = create_stats_buffers(features, norm_mode_map, stats)
     return norm_mode_map, stats_buffers
 
@@ -116,7 +133,11 @@ def pad_and_cat(tensor_list: List[torch.Tensor]) -> torch.Tensor:
     stacked_tensor = torch.cat(padded_tensors, dim=1)
     return stacked_tensor
 
-
+'''
+    从 Beta 分布中批量采样
+    Beta 分布生成的数值在 [0, 1] 区间内。在深度学习中，这种采样常用于 Mixup 数据增强 
+    （生成混合比例 λ ）或某些概率模型中。
+'''
 def sample_beta(alpha: float, beta: float, bsize: int, device) -> torch.Tensor:
     m = torch.distributions.beta.Beta(torch.tensor([alpha]), torch.tensor([beta]))
     return m.sample((bsize,)).to(device).reshape((bsize,))
@@ -137,12 +158,18 @@ def preprocess_qwen_visual(
     tokenizer,
     grid_thw_image: Optional[List] = None,
 ) -> Dict:
+    '''
+        grid_thw_image:一个整数列表，存储了每张图片对应的 Token 数量
+        （通常对应图片的 patch 数量或 grid 大小）。该列表是扁平化的，
+        按顺序对应所有对话中出现的所有图片。
+    '''
     grid_thw_image = grid_thw_image or []
     roles = {"human": "user", "gpt": "assistant"}
     system_message = "You are a helpful assistant."
     visual_replicate_index_image = 0
     input_ids = []
     for source in sources:
+        # 尝试检查对话的第一句话，如果不是 "human" (user) 发起的，则跳过该句
         try:
             if roles[source[0]["from"]] != roles["human"]:
                 source = source[1:]
@@ -164,6 +191,11 @@ def preprocess_qwen_visual(
                     new_parts = []
                     for i in range(len(parts) - 1):
                         new_parts.append(parts[i])
+                        '''
+                            <|image_pad|> : 这是一个特殊的占位符 Token。
+                            在模型内部计算时，这些 Token 的 Embedding 会
+                            被替换为真实的图像特征向量（Visual Embeddings）。
+                        '''
                         if visual_replicate_index_image < len(grid_thw_image):
                             replacement = (
                                 "<|vision_start|>"
@@ -182,7 +214,11 @@ def preprocess_qwen_visual(
     input_ids = input_ids[:, : tokenizer.model_max_length]
     return dict(input_ids=input_ids)
 
-
+'''
+    该函数是实现 Multimodal Rotary Positional Embedding (M-RoPE) 的核心组件。
+    它打破了传统 LLM 将所有 Token 视为一维序列的限制，赋予了视觉 Token 真实的二维
+    （图像）或三维（视频）空间结构信息，从而让模型能更好地理解视觉内容的几何和时间关系。
+'''
 def get_rope_index_3(
     spatial_merge_size: Optional[int] = 2,
     input_ids: Optional[torch.LongTensor] = None,
@@ -198,6 +234,8 @@ def get_rope_index_3(
     vision_start_token_id = 151652
     mrope_position_deltas = []
     if input_ids is not None and (image_grid_thw is not None or video_grid_thw is not None):
+        # total_input_ids (Batch Level) 
+        # 形状:(Batch_Size, Sequence_Length)
         total_input_ids = input_ids
         if attention_mask is None:
             attention_mask = torch.ones_like(total_input_ids)
@@ -211,11 +249,22 @@ def get_rope_index_3(
         image_index, video_index = 0, 0
         attention_mask = attention_mask.to(total_input_ids.device)
         for i, input_ids in enumerate(total_input_ids):
+            # 去除 Padding 后的有效 Token 序列
             input_ids = input_ids[attention_mask[i] == 1]
             vision_start_indices = torch.argwhere(input_ids == vision_start_token_id).squeeze(1)
+            # vision_tokens 是一个包含所有视觉片段类型的向量。
             vision_tokens = input_ids[vision_start_indices + 1]
+            ''' 
+                <|vision_start|> + <|pad_token|> * N + <|vision_end|>
+                - 如果是 图片 ，中间全是 <|image_pad|> (ID: 151655)。
+                - 如果是 视频 ，中间全是 <|video_pad|> (ID: 151656)。
+            '''
             image_nums = (vision_tokens == image_token_id).sum()
             video_nums = (vision_tokens == video_token_id).sum()
+            '''
+                将tensor转换成list以在CPU完成指定token的定位，
+                避免在 GPU Tensor 上频繁做这种基于值的细粒度控制流查找，避免大量的 CPU-GPU 同步开销
+            '''
             input_tokens = input_ids.tolist()
             llm_pos_ids_list: list = []
             st = 0
@@ -253,12 +302,66 @@ def get_rope_index_3(
                     w.item() // spatial_merge_size,
                 )
                 text_len = ed - st
+                # 取上一个片段（无论是文本还是图像）中最大的位置索引值，然后 +1
                 st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
+                '''
+                    - View : 变为 (1, text_len) 的二维张量。
+                    - Expand : 在第 0 维复制 3 次，变为 (3, text_len) 。
+                    - 物理意义 : 对于纯文本，它在 Time, Height, Width 三个维度的位置
+                      是退化的，即 T = H = W 。所以这三个维度的索引值必须完全相同。
+
+                    加上全局偏移 : + st_idx
+                    - 将相对位置（从 0 开始）平移到全局位置（从 st_idx 开始）。
+                '''
                 llm_pos_ids_list.append(torch.arange(text_len).view(1, -1).expand(3, -1) + st_idx)
+                '''
+                    假设我们有一个视觉块，其尺寸为：
+                    - T (时间/帧数) : llm_grid_t (例如 2)
+                    - H (高度) : llm_grid_h (例如 2)
+                    - W (宽度) : llm_grid_w (例如 2)
+                    - 总 Token 数 : 2 × 2 × 2 = 8
+                '''
+                '''
+                    1. 生成 T (时间) 索引 ( t_index )
+                    - 目标 : 让每个时间步内的所有空间像素 (H*W) 共享同一个时间坐标。
+                    - 过程 :
+                        1. arange : 生成 [0, 1] 。
+                        2. view(-1, 1) : 变为列向量 [[0], [1]] 。
+                        3. expand : 沿水平方向复制H × W (4) 次 -> [[0,0,0,0], [1,1,1,1]] 。
+                        4. flatten : 展平 -> [0, 0, 0, 0, 1, 1, 1, 1] 。
+                    含义 : 前 4 个 Token 属于第 0 帧，后 4 个 Token 属于第 1 帧。
+                '''
                 t_index = torch.arange(llm_grid_t).view(-1, 1).expand(-1, llm_grid_h * llm_grid_w).flatten()
+                '''
+                    2. 生成 H (高度) 索引 ( h_index )
+                    - 目标 : 在每一帧内，同一行的像素共享相同的高度坐标，并随时间重复。
+                    - 过程 :
+                    1. arange : 生成 [0, 1] 。
+                    2. view : 变为 (1, H, 1) -> [[[0], [1]]] 。
+                    3. expand :
+                    - T 维复制 -> 每一帧都有同样的高度结构。
+                    - W 维复制 -> 同一行有 W 个像素。
+                    4. flatten : 展平 -> [0, 0, 1, 1, 0, 0, 1, 1] (随 W 重复，随 T 重复)。
+                '''
                 h_index = torch.arange(llm_grid_h).view(1, -1, 1).expand(llm_grid_t, -1, llm_grid_w).flatten()
+                '''
+                    3. 生成 W (宽度) 索引 ( w_index )
+                    - 目标 : 最快速变化的维度，对应每一行的像素列坐标。
+                    - 过程 :
+                    1. arange : 生成 [0, 1] 。
+                    2. view : 变为 (1, 1, W) -> [[[0, 1]]] 。
+                    3. expand : 填满 T 和 H 维度。
+                    4. flatten : 展平 -> [0, 1, 0, 1, 0, 1, 0, 1] 。
+                '''
                 w_index = torch.arange(llm_grid_w).view(1, 1, -1).expand(llm_grid_t, llm_grid_h, -1).flatten()
                 llm_pos_ids_list.append(torch.stack([t_index, h_index, w_index]) + text_len + st_idx)
+                '''
+                    - 更新后的 st 将指向这段视觉内容 之后 的第一个 Token
+                     （通常是后续的文本或者下一个视觉块的开始）
+                    - 这行代码相当于说： “我已经处理完从 ed 开始的这张图片/这段视频了，
+                      它占用了 T*H*W 个 Token，现在把指针移到这张图后面，准备处理接下
+                      来的内容。”
+                '''
                 st = ed + llm_grid_t * llm_grid_h * llm_grid_w
             if st < len(input_tokens):
                 st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
