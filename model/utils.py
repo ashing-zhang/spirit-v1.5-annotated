@@ -368,8 +368,19 @@ def get_rope_index_3(
                 st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
                 text_len = len(input_tokens) - st
                 llm_pos_ids_list.append(torch.arange(text_len).view(1, -1).expand(3, -1) + st_idx)
+            # 结果 : 得到一个完整的 (3, Total_Seq_Len) 矩阵，包含了该样本所有 Token 的 3D 位置信息。
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
+            # 只填充 attention_mask 为 1 的有效区域，跳过 Padding 部分
             position_ids[..., i, attention_mask[i] == 1] = llm_positions.to(position_ids.device)
+            '''
+                - delta = llm_positions.max() + 1 - len(total_input_ids[i])
+                - 含义 : 这是 RoPE 位置索引的 最大值 与 实际 Token 数量 之间的差值。
+                为什么需要这个？
+                - 在标准 LLM 中，位置索引最大值通常等于 SeqLen - 1 ，差值为 0。
+                - 但在多模态 RoPE 中，为了给 2D/3D 视觉特征分配位置，我们使用了“虚拟”的坐标空间。例如一张 2 × 2 的图，虽然只占 4 个 Token，
+                  但为了保持空间连续性，我们可能赋予它跨度更大的位置 ID（通过 st_idx 累加）。或者在某些实现中，为了给未来扩展留空间，ID 可能会跳跃。
+                - 这个 delta 告诉模型： “我的位置 ID 跑得比实际 Token 数量快了多少” ，这对于处理位置编码的外推（Extrapolation）或长度归一化非常重要。
+            '''
             mrope_position_deltas.append(llm_positions.max() + 1 - len(total_input_ids[i]))
         mrope_position_deltas = torch.tensor(mrope_position_deltas, device=input_ids.device).unsqueeze(1)
         return position_ids, mrope_position_deltas

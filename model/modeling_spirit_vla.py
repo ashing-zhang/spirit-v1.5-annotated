@@ -390,6 +390,12 @@ class BasicTransformerBlock(nn.Module):
 
 
 class BaseDiT(ModelMixin, ConfigMixin):
+    '''
+        register_to_config is a Python decorator used in the Hugging Face 
+        Diffusers library. It is applied to a class’s __init__ method so 
+        that all (non-ignored) init parameters automatically become part 
+        of the model’s saved configuration.
+    '''
     @register_to_config
     def __init__(
         self,
