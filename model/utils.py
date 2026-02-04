@@ -363,6 +363,7 @@ def get_rope_index_3(
                       来的内容。”
                 '''
                 st = ed + llm_grid_t * llm_grid_h * llm_grid_w
+            # 处理剩余的尾部文本
             if st < len(input_tokens):
                 st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
                 text_len = len(input_tokens) - st
