@@ -256,11 +256,13 @@ class BaseDiTConfig(PretrainedConfig):
             "cross_attention_dim": cross_attention_dim,
         }
 
-
+# 将标量时间步转换为高维向量 temb
 class TimestepEncoder(nn.Module):
     def __init__(self, embedding_dim, compute_dtype=torch.float32):
         super().__init__()
+        # 将时间步映射为正弦/余弦位置编码
         self.time_proj = Timesteps(num_channels=256, flip_sin_to_cos=True, downscale_freq_shift=1)
+        # 过多层感知机将位置编码映射到 time_embed_dim 维度
         self.timestep_embedder = TimestepEmbedding(in_channels=256, time_embed_dim=embedding_dim)
 
     def forward(self, timesteps):
@@ -290,6 +292,10 @@ class AdaLayerNorm(nn.Module):
         x: torch.Tensor,
         temb: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        '''
+            x (序列特征) ：形状通常为 (Batch_Size, Sequence_Length, Dim)
+            temb (时间步嵌入) ：形状通常为 (Batch_Size, Dim)
+        '''
         temb = self.linear(self.silu(temb))
         scale, shift = temb.chunk(2, dim=1)
         x = self.norm(x) * (1 + scale[:, None]) + shift[:, None]
@@ -391,10 +397,13 @@ class BasicTransformerBlock(nn.Module):
 
 class BaseDiT(ModelMixin, ConfigMixin):
     '''
-        register_to_config is a Python decorator used in the Hugging Face 
+        - register_to_config is a Python decorator used in the Hugging Face 
         Diffusers library. It is applied to a class’s __init__ method so 
         that all (non-ignored) init parameters automatically become part 
         of the model’s saved configuration.
+        - This means later you can save and reload the model configuration 
+          with save_config() / from_config() and get back the same settings 
+          easily.
     '''
     @register_to_config
     def __init__(
@@ -417,6 +426,11 @@ class BaseDiT(ModelMixin, ConfigMixin):
     ):
         super().__init__()
         self.attention_head_dim = attention_head_dim
+        '''
+            如果没有调用 super().__init__() ，self.inner_dim = 
+            self.config.num_attention_heads ... 就会报错，
+            因为 self.config 尚未被正确初始化。
+        '''
         self.inner_dim = self.config.num_attention_heads * self.config.attention_head_dim
         self.timestep_encoder = TimestepEncoder(embedding_dim=self.inner_dim, compute_dtype=self.config.compute_dtype)
         all_blocks = []
@@ -489,6 +503,10 @@ class SpiritVLAPolicy(nn.Module):
     - `batch` is a dict containing images, `robot_type`, task string, and state/action tensors.
     Output:
     - unnormalized action trajectories (shape: B x T x action_dim).
+
+    核心逻辑是将 视觉-语言理解 与 动作生成 解耦：
+        1. VLM Backbone ：负责理解图像和文本指令，提取高层次的语义特征。
+        2. DiT Head ：利用 VLM 提取的特征作为条件，通过流匹配（Flow Matching）生成具体的机器人动作轨迹。
     """
 
     config_class = SpiritVLAConfig
@@ -529,6 +547,12 @@ class SpiritVLAPolicy(nn.Module):
         self.num_vlm_last_embd = dit_config.num_vlm_last_embd
 
         vlm_hidden_size = self.qwen.config.text_config.hidden_size
+        '''
+            投影层 ( Projections ) ：
+            - proj_vlm_output ：将 VLM 的隐藏层输出维度映射到 DiT 的隐藏层维度。
+            - state_proj / action_in_proj ：将机器人状态和动作投影到 DiT 的输入维度。
+            - action_out_proj ：将 DiT 的输出投影回动作维度。
+        '''
         self.proj_vlm_output = (
             nn.Identity()
             if vlm_hidden_size == config.dit_hidden_size or config.dit_cross_attention_dim is not None
@@ -599,6 +623,13 @@ class SpiritVLAPolicy(nn.Module):
         att_masks = att_masks[None, :].expand(bsize, len(att_masks))
         return embs, pad_masks, att_masks
 
+    '''
+        输入参数
+        - state : (B, 1, Max_State_Dimension) - 机器人的当前状态（Proprioception）。
+        - vlm_last_embed : (B, VLM_Sequence_Length, VLM_Last_Embed_Dimension) - VLM 提取的视觉语言特征。
+        - x_t : (B, Action_teps, Max_Action_Dimension) - 当前时间步的含噪动作序列。
+        - timestep : (Batch_Size,) - 当前的时间步（标量）。
+    '''
     def _denoise_step(
         self,
         state,
@@ -606,7 +637,31 @@ class SpiritVLAPolicy(nn.Module):
         x_t,
         timestep,
     ):
+        '''
+            _embed_suffix函数将状态和动作拼接并投影到 DiT 的隐藏层维度。
+            - 投影 State :
+                - state (B, 1, S_dim) -> self.state_proj -> state_emb (B, 1, H_dit)
+            - 投影 Action :
+                - x_t (B, T_act, A_dim) -> self.action_in_proj -> action_emb (B, T_act, H_dit)
+            - 拼接 (Concat) :
+                - 将 state_emb 和 action_emb 在序列维度（dim=1）拼接。
+                - suffix_embs = Concat([state_emb, action_emb], dim=1)
+                - Shape : (B, 1 + T_act, H_dit)
+                - 这里的 1 是状态 Token， T_act 是动作 Token 序列。
+        '''
         suffix_embs, _, _ = self._embed_suffix(state, x_t)
+        '''
+            - Input :
+                - hidden_states : (B, 1 + T_act, H_dit) (主要序列)
+                - encoder_hidden_states : (B, L_vlm, H_vlm) (条件上下文)
+                - timestep : (B,)
+            - Processing :
+                - DiT 内部通过 Self-Attention 处理 hidden_states 自身的依赖。
+                - 通过 Cross-Attention 将 encoder_hidden_states (VLM特征) 注入到 hidden_states 中。
+                - 通过 AdaLayerNorm 将 timestep 注入。
+            - Output :
+                - suffix_out : (B, 1 + T_act, H_dit) (保持输入形状不变)
+        '''
         suffix_out = self.dit(
             hidden_states=suffix_embs,
             encoder_hidden_states=vlm_last_embed,
@@ -633,6 +688,7 @@ class SpiritVLAPolicy(nn.Module):
         dt = torch.tensor(dt, dtype=torch.float32, device=device)
         x_t = noise
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
+        # 从 time = 1.0 到 time = 0.0 进行迭代
         while time >= -dt / 2:
             expanded_time = time.expand(bsize)
             v_t = self._denoise_step(
@@ -721,6 +777,16 @@ class SpiritVLAPolicy(nn.Module):
             position_ids_list.append(position_ids)
         return pixel_values_list, image_grid_thw_list, input_ids_list, position_ids_list
 
+    '''
+        - prepare_state 函数准备的 state 数据（对应键 OBS_ROBOT = "observation.state"）
+          包含的是机器人的 本体感知状态（Proprioception） 。
+        - 具体包含的内容取决于机器人的类型（ robot_type ），主要涵盖 
+          末端执行器（End-Effector）的位姿 和 夹爪（Gripper）的状态 。
+        - prepare_state 最终返回的 state 张量：
+            1. 形状 ： (Batch_Size, 1, max_state_dim) （经过 pad_vector 补齐到最大维度）。
+            2. 内容 ：包含了机器人的 位置、姿态（旋转）和夹爪开合度 信息。
+            3. 预处理 ：在输入模型前，这些数据已经在 executor.py 中经过了坐标转换（如四元数转旋转向量）和归一化处理。
+    ''' 
     def prepare_state(self, batch):
         state = batch[OBS_ROBOT]
         if state.ndim == 2:
@@ -749,6 +815,7 @@ class SpiritVLAPolicy(nn.Module):
         input_ids = input_ids[:, :model_max_length]
         position_ids = pad_and_cat(position_ids_list)[:, :, :model_max_length].to(device).contiguous()
         attention_mask = input_ids.ne(self.language_tokenizer.pad_token_id).to(device)
+        # VLM 不直接输出动作，而是作为特征提取器。DiT 负责“翻译”这些特征为物理动作
         vlm_outputs = self.qwen.forward(
             pixel_values=pixel_values,
             input_ids=input_ids,
@@ -761,6 +828,10 @@ class SpiritVLAPolicy(nn.Module):
         num_vlm_last_embd = self.num_vlm_last_embd
         num_vlm_last_embd = min(num_vlm_last_embd, len(vlm_outputs.hidden_states))
         vlm_last_embed = torch.cat(vlm_outputs.hidden_states[-num_vlm_last_embd:], dim=1)
+        '''
+            条件生成 ：DiT 是完全条件化的，它不仅依赖 VLM 的语义特征（Cross-Attention），
+            还依赖机器人的当前状态（Concat 输入）
+        '''
         actions = self._sample_actions_unified(
             state,
             vlm_last_embed,
